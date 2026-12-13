@@ -1,0 +1,506 @@
+struct Camera {
+ vp:mat4x4f, eye:vec4f, right:vec4f, extent:vec4f, forward:vec4f,
+ fires:array<vec4f,64>, environment:vec4f,
+ fx:vec4f, hits:array<vec4f,8>
+}
+struct Instance { model:mat4x4f, flags:vec4f, wear:vec4f }
+struct Vertex {
+ @location(0) pos:vec3f, @location(1) normal:vec3f, @location(2) uv:vec2f, @location(3) color:vec4f
+}
+struct Varying {
+ @builtin(position) clip:vec4f,
+ @location(0) pos:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f, @location(3) color:vec3f,
+ @location(4) @interpolate(flat) flags:vec4f,
+ @location(5) @interpolate(flat) gear:vec4f,
+ @location(6) @interpolate(flat) deathAge:f32
+}
+@group(0) @binding(0) var<uniform> cam:Camera;
+@group(0) @binding(1) var<storage,read> objects:array<Instance>;
+@group(0) @binding(2) var shadows:texture_depth_2d;
+@group(0) @binding(3) var shadeSampler:sampler_comparison;
+@group(0) @binding(4) var<storage,read> bones:array<mat4x4f>;
+@group(2) @binding(0) var reflectionMap:texture_2d<f32>;
+@group(2) @binding(1) var reflectionFilter:sampler;
+@group(1) @binding(0) var diffuse:texture_2d<f32>;
+@group(1) @binding(1) var wrap:sampler;
+@group(1) @binding(2) var detail:texture_2d<f32>;
+const sunDir=vec3f(.548,.679,.487);
+fn hash(v:f32)->f32 { return fract(sin(v)*43758.545); }
+fn rand2(v:vec2f)->f32 {
+ var q=fract(vec3f(v.xyx)*vec3f(.1031,.103,.0973)); q+=dot(q,q.yzx+33.33);
+ return fract((q.x+q.y)*q.z);
+}
+fn noise(p:vec2f)->f32 {
+ let a=floor(p); let t=fract(p); let f=t*t*(3.-2.*t);
+ return mix(mix(rand2(a),rand2(a+vec2f(1.,0.)),f.x),mix(rand2(a+vec2f(0.,1.)),rand2(a+1.),f.x),f.y);
+}
+fn fbm(p:vec2f)->f32 {
+ return .516*noise(p)+.257*noise(p*2.17)+.14*noise(p*4.51)+.087*noise(p*9.7);
+}
+fn shadowClip(p:vec3f)->vec4f {
+ let xy=p.xy-p.z*(sunDir.xy/sunDir.z);
+ return vec4f(xy/vec2f(4400.,3900.),(2450.-p.z)/2720.,1.);
+}
+fn shadowAt(p:vec3f)->f32 {
+ let coord=shadowClip(p); let uv=coord.xy*vec2f(.5,-.5)+.5;
+ if(any(uv<vec2f(.001))||any(uv>vec2f(.999))){return 1.;}
+ let b=vec2f(.00014,.00014); let z=coord.z-.00134;
+ return .25*(textureSampleCompareLevel(shadows,shadeSampler,uv+b,z)+textureSampleCompareLevel(shadows,shadeSampler,uv-b,z)
+   +textureSampleCompareLevel(shadows,shadeSampler,uv+vec2f(b.x,-b.y),z)+textureSampleCompareLevel(shadows,shadeSampler,uv+vec2f(-b.x,b.y),z));
+}
+fn transform(v:Vertex,i:u32)->Varying {
+ let o=objects[i]; let actor=o.flags.x==5.;
+ var out:Varying; var xyz=v.pos; var n=v.normal;
+ var mat=o.flags.y; var color=v.color.rgb; var region=0.;
+ if(actor){
+    let code=u32(v.color.w);
+    let joint=bones[u32(o.flags.w)+(code&63u)];
+    let variant=(code>>6u)&3u; region=f32((code>>8u)&7u);
+    mat=f32((code>>11u)&15u);
+    let seed=o.flags.z; let r=fract(seed*103.2+region*.28);
+    // A different fit at each joint group, deterministic for all levels of detail.
+    if(region==1.){xyz*=vec3f(.955+.09*r,.98+.05*r,.95+.103*fract(57.*seed));}
+    if(region==2.){xyz*=vec3f(1.,.93+.157*r,.92+.169*r);}
+    if(region==4.){xyz*=.93+.145*r;}
+    xyz=(joint*vec4f(xyz,1.)).xyz;
+    n=(joint*vec4f(n,0.)).xyz;
+    let visibleTag=select(u32(o.wear.w),1u+u32(fract(23.91*seed)*3.),code>=32768u);
+    if(variant!=0u&&variant!=visibleTag){xyz=vec3f(0.);}
+    let accent=fract(seed*35.21); let metal=fract(seed*31.022);
+    if(mat==1.||mat==3.||mat==2.) {
+       color*=mix(vec3f(.66,.59,.54),vec3f(1.22,1.26,1.29),metal)*(.91+.19*r);
+       if(mat==3.){color*=vec3f(.912,.95,1.01);}
+    }
+    if(mat==5.) {
+       color*=select(vec3f(.78,.868,.935),vec3f(.90,.905,.958),o.flags.y>.5);
+       color*=select(mix(vec3f(.77,.58,.7),vec3f(1.33,1.17,1.),accent),
+          mix(vec3f(.88,.64,.62),vec3f(1.35,1.41,1.27),accent),o.flags.y>.5);
+    }
+    else if(mat==7.){color*=mix(vec3f(.53,.43,.38),vec3f(1.13,1.16,1.13),fract(seed*81.42));}
+    else if(mat==6.||mat==9.){color*=.68+.55*accent;}
+ }else if(o.flags.x==2.){
+    let t=cam.eye.w*2.35+xyz.x*.031+xyz.y*.019;
+    xyz+=vec3f(18.*sin(t),11.*sin(t*1.2),6.*cos(t))*clamp(v.uv.y,0.,1.);
+ }
+ var world=o.model*vec4f(xyz,1.);
+ // Actor instances store deathAge in the otherwise unused affine row.
+ out.deathAge=o.model[0][3];
+ if(actor){world.w=1.;}
+ out.clip=cam.vp*world;out.pos=world.xyz;out.n=(o.model*vec4f(n,0.)).xyz;
+ if(o.flags.x==6.){
+   let r=vec3f(cam.right.xy,0.);
+   let basis=mat3x3f(r,cam.forward.xyz,cross(r,cam.forward.xyz));
+   out.pos=cam.eye.xyz+basis*world.xyz;
+   out.n=basis*out.n;
+   out.clip=vec4f(world.x*1.57/cam.extent.z,world.z*1.57,(world.y-.1)*(300./299.9),world.y);
+ }
+ out.uv=v.uv;out.color=color;out.flags=vec4f(o.flags.xyz,mat);out.gear=vec4f(o.wear.xyz,region);
+ return out;
+}
+// During a transition the two instances share one skeleton. The main view
+// uses complementary masks on the four MSAA samples. Keep one caster so
+// shadows do not double up or acquire stippled edges.
+fn coverage(pixel:vec2f)->f32 {
+ return fract(52.982*fract(dot(floor(pixel),vec2f(.06711056,.00583715))));
+}
+fn modelSamples(pixel:vec2f,fade:f32)->u32 {
+ if(fade==0.){return 15u;}
+ let count=u32(floor(4.*abs(fade)+coverage(pixel)));
+ let mask=(1u<<count)-1u;
+ return select(15u^mask,mask,fade<0.);
+}
+@vertex fn vsDepth(v:Vertex,@builtin(instance_index) i:u32)->@builtin(position) vec4f{
+ let p=transform(v,i);
+ let fade=p.gear.z;
+ if(p.flags.x==5. && (fade>=.5 || (fade<0. && fade>-.5))){return vec4f(0.,0.,-1.,1.);}
+ return shadowClip(p.pos);
+}
+@vertex fn vsMain(v:Vertex,@builtin(instance_index) i:u32)->Varying{return transform(v,i);}
+fn mist(dir:vec3f)->vec3f{
+ let a=pow(max(0.,dot(sunDir,dir)),6.);
+ if(cam.environment.x==1.){return mix(vec3f(.409,.569,.582),vec3f(.94,.88,.672),a);}
+ return mix(vec3f(.593,.464,.412),vec3f(.99,.661,.383),a);
+}
+// The far camera sees a cool, textured surface with hotter moving figures.
+// Write heat before the main haze model, so it remains legible at elevation.
+fn thermalSurface(v:Varying,n:vec3f,view:vec3f,tex:vec3f,shadow:f32)->vec3f{
+ let material=v.flags.w;
+ let sun=max(0.,dot(n,sunDir))*shadow;
+ let facing=clamp(dot(n,view),0.,1.);
+ let patina=dot(tex*v.color,vec3f(.29,.57,.14));
+ let terrain=.131+.103*sun+.086*facing+.057*shadow+.23*clamp(patina,0.,1.);
+ if(v.flags.x==5.){
+    // Differences between leather, exposed skin, iron and textiles survive
+    // the white-hot presentation. Fallen figures cool from their last pose.
+    let iron=material==1.||material==2.||material==3.;
+    let warmth=select(.774,.641,iron)+.161*facing+.051*sun+.115*patina;
+    let cooled=mix(warmth,.327+.09*sun+.052*patina,smoothstep(.18,3.6,v.deathAge));
+    return vec3f(cooled);
+ }
+ if(v.flags.x==3.||material==10.){return vec3f(.70+.06*patina);}
+ let noiseFloor=.047*(noise(v.pos.xy*.006+v.pos.z*.002)-.5);
+ return vec3f(min(.542,terrain+noiseFloor));
+}
+
+// Project residual heat, char and the spreading dust front on the actual
+// visible surfaces. This follows sloped ground and leaves no floating decal.
+fn impactLight(initial:vec3f,pos:vec3f,n:vec3f,actor:bool,wet:bool)->vec3f{
+ var c=initial;
+ let ir=cam.fx.x>.5;
+ let tint=select(vec3f(1.12,.457,.125),vec3f(.89),ir);
+ for(var i=0u;i<u32(cam.fx.y);i++){
+   let blast=cam.hits[i];
+   let age=blast.w;
+   let rel=pos-blast.xyz;
+   let r2=dot(rel,rel);
+   if(r2>910.*910.){continue;}
+   let r=length(rel.xy);
+   if(age<.81){
+     let toLight=vec3f(0.,0.,77.+146.*age)-rel;
+     let fall=clamp(1.-dot(toLight,toLight)/(910.*910.),0.,1.);
+     let diffuseGlow=max(.0,dot(n,toLight)*inverseSqrt(max(1.,dot(toLight,toLight))));
+     let pulse=3.1*exp(-20.*age)+.79*exp(-4.7*age);
+     c+=tint*fall*fall*pulse*(.14+.86*diffuseGlow);
+   }
+   if(actor||abs(rel.z)>159.||r>534.){continue;}
+   let face=smoothstep(.18,.76,n.z)*(1.-smoothstep(73.,159.,abs(rel.z)));
+   let grain=noise(pos.xy*.033);
+   if(age<.88){
+      let ring=r+grain*10.-475.*(1.-exp(-4.1*age));
+      let front=(1.-smoothstep(5.,35.,abs(ring)))*(1.-smoothstep(.14,.88,age));
+      c+=front*face*select(vec3f(.182,.136,.083),vec3f(.223),ir||wet);
+      c*=1.-front*face*.27*smoothstep(-8.,13.,ring);
+   }
+   if(wet){
+      let pulse=r-288.*age;
+      let wake=(1.-smoothstep(4.,124.,abs(pulse)))*(1.-smoothstep(.33,1.88,age));
+      c+=vec3f(.18,.22,.23)*wake*(.55+.45*cos(pulse*.121+grain));
+   }else if(r<249.){
+      let ash=grain*.51+noise(pos.xy*.084)*.34+.15*noise(pos.xy*.221);
+      let ragged=r+68.*(ash-.5)+38.*(noise(pos.xy*.013)-.5);
+      let burn=(1.-smoothstep(47.,182.,ragged))*face*(1.-smoothstep(8.,14.,age));
+      let coal=smoothstep(.53,.73,ash)*exp(-age*.68);
+      c=mix(c,c*(.18+.34*ash)+select(vec3f(.044,.019,.012),vec3f(.116),ir),burn);
+      c+=tint*burn*(coal+.53*exp(-age*.93));
+   }
+ }
+ return c;
+}
+struct Surface {
+ @location(0) color:vec4f,
+ @builtin(sample_mask) mask:u32
+}
+@fragment fn fsMain(v:Varying)->Surface{
+ let actor=v.flags.x==5.; let mat=v.flags.w; let seed=v.flags.z;
+ let shift=select(vec2f(0.),vec2f(fract(seed*17.13),fract(seed*27.91)),actor&&mat!=7.);
+ let uv=v.uv+shift;
+ let tex=textureSample(diffuse,wrap,uv); let nm=textureSample(detail,wrap,uv).rgb;
+ let dx=dpdx(v.pos);let dy=dpdy(v.pos);
+ let a=dpdx(uv);let b=dpdy(uv);
+ if(!actor&&v.flags.z>.5&&tex.a<.41){discard;}
+ let toEye=cam.eye.xyz-v.pos; let dist=length(toEye);let view=toEye/dist;
+ var g=normalize(v.n)*select(-1.,1.,dot(v.n,view)>0.);
+ let tx=cross(dy,g)*a.x+cross(g,dx)*b.x;
+ let ty=cross(dy,g)*a.y+cross(g,dx)*b.y;
+ let n=normalize(g+((nm.x*2.-1.)*tx+(nm.y*2.-1.)*ty)*.82*inverseSqrt(max(1e-15,max(dot(tx,tx),dot(ty,ty)))));
+ let edge=pow(1.-max(0.,min(1.,dot(view,n))),3.);
+ let shadow=shadowAt(v.pos);
+ // Resolve coverage and the underwater mask in either imaging mode.
+ let submerged=select(0.,.04+clamp(-v.pos.z/80.,0.,.96),v.pos.z<0.);
+ let alpha=select(1.,submerged,cam.environment.x==1.);
+ let mask=modelSamples(v.clip.xy,select(0.,v.gear.z,actor));
+ if(cam.fx.x>.5){
+    // Fade the upper surfaces of arches and towers around the reticle
+    // using the same four-sample coverage as the character meshes.
+    var thermalMask=mask;
+    if(!actor && v.pos.z>cam.fx.z+85.){
+       let q=length(v.clip.xy-.5*cam.extent.xy)/min(cam.extent.x,cam.extent.y);
+       let cut=smoothstep(85.,175.,v.pos.z-cam.fx.z)*(1.-smoothstep(.075,.246,q));
+       thermalMask=modelSamples(v.clip.xy,-cut);
+    }
+    var thermal=thermalSurface(v,n,view,tex.rgb,shadow);
+    if(cam.fx.y>.5){thermal=impactLight(thermal,v.pos,n,actor,false);}
+    return Surface(vec4f(thermal,alpha),thermalMask);
+ }
+ let sky=.5+.5*n.z;let key=max(0.,dot(n,sunDir));
+ let facing=max(0.,dot(n,normalize(view+vec3f(-.44,-.12,.68))));
+ var base=tex.rgb*v.color;
+ var roughness=nm.z;
+ let metallic=mat==1.||mat==2.;
+ var light=mix(vec3f(.244,.176,.164),vec3f(.56,.59,.71),sky);
+ light+=vec3f(1.28,.86,.5)*key*shadow;
+ if(cam.environment.x==1.){
+    light=mix(vec3f(.166,.238,.247),vec3f(.597,.743,.817),sky)+vec3f(.972,1.,.782)*key*shadow;
+    base=mix(base,base*vec3f(.54,.74,.78),.61*(1.-smoothstep(0.,33.,v.pos.z)));
+ }
+ if(actor){
+    light+=(vec3f(.29,.26,.24)*facing+.103+cam.forward.w*.19*(1.-smoothstep(320.,590.,dist)));
+    let weather=fbm(uv*8.5+seed*19.);
+    if(metallic||mat==3.||mat==4.||mat==9.) {
+       let damage=1.-smoothstep(.38,.54,weather+.29-.39*v.gear.x);
+       base=mix(base,base*vec3f(.60,.51,.44)+vec3f(.047,.019,.012),damage*.91);
+       roughness+=.29*damage;
+       let streak=abs(fract(uv.y*6.6+uv.x*1.13+seed*38.)-.5);
+       base+=vec3f(.135,.114,.086)*(1.-smoothstep(.0,.021,streak))*smoothstep(.5,.65,weather)*v.gear.x;
+    }
+    if(mat==5.||mat==6.){ base*=.83+.32*weather; }
+ }else if(v.flags.x==6.){
+    light+=vec3f(.39,.37,.34)*facing+.16;
+ }else{
+    light*=mix(.79,1.,shadow);
+    if(mat==11.){light*=.9+.18*noise(v.pos.xy*.005);}
+ }
+ let halfDir=normalize(sunDir+view);
+ let gloss=clamp(1.-roughness,.028,1.);
+ let spec=pow(max(0.,dot(n,halfDir)),10.+gloss*78.)*shadow;
+ let refl=reflect(-view,n);
+ var lit=base*light;
+ lit+=vec3f(1.,.76,.51)*spec*gloss*select(.35,1.08,metallic);
+ if(metallic){
+    lit+=gloss*vec3f(.27,.292,.34)*(smoothstep(-.18,.77,refl.z)*.67+edge);
+    lit+=gloss*vec3f(.44,.35,.25)*exp(-15.*abs(refl.z-.165));
+ }
+ if(actor){
+    lit+=vec3f(.36,.284,.224)*edge*sky*(.43+gloss);
+    lit+=vec3f(.235,.044,.023)*v.gear.y;
+ }
+ if(v.flags.x==3.||mat==10.){lit=max(lit,vec3f(1.43,.295,.051)*(.93+.15*sin(v.pos.z*.051+cam.eye.w*2.41)));}
+ if(cam.environment.x==1.&&(v.flags.x==3.||mat==10.)){
+    lit=vec3f(.27,1.36,1.03)*(.87+.13*sin(cam.eye.w*1.68+v.pos.x*.014));
+ }
+ var haze=mist(-view);
+ let far=1.-exp(-pow(max(dist-555.,0.)/8200.,1.46));
+ let smoke=.07*(1.-smoothstep(0.,330.,v.pos.z))*smoothstep(200.,3400.,dist);
+ var fog=clamp(far*.78+smoke,0.,.9)*select(1.,.59,mat==10.);
+ if(cam.environment.x==1.){
+    let vapor=.165*(1.-smoothstep(32.,421.,v.pos.z))*smoothstep(100.,1720.,dist);
+    fog=clamp(.97*(1.-exp(-pow(max(0.,dist-195.)/5580.,1.32)))+vapor,0.,.94);
+ }
+ var c=mix(lit,haze,fog);
+ if(cam.fx.y>.5){c=impactLight(c,v.pos,n,actor,false);}
+ let p=v.clip.xy/cam.extent.xy-.5;
+ let knee=max(c-.77,vec3f(0.));
+ let graded=(min(c,vec3f(.77))+knee/(1.+3.72*knee))*(1.-.43*dot(p,p));
+ return Surface(vec4f(graded,alpha),mask);
+}
+
+@vertex fn vsSky(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{
+ let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(p[i],1.,1.);
+}
+@fragment fn fsSky(@builtin(position) pixel:vec4f)->@location(0) vec4f{
+ if(cam.fx.x>.5){return vec4f(vec3f(.073+.087*pixel.y/cam.extent.y),1.);}
+ let xy=(pixel.xy/cam.extent.xy-.5)*vec2f(cam.extent.z,-1.)*2.*cam.right.w;
+ let right=vec3f(cam.right.xy,0.);
+ let d=normalize(cam.forward.xyz+xy.x*right+xy.y*cross(right,cam.forward.xyz));
+ let p=d.xy/(.1+max(.0,d.z));
+ let t=cam.eye.w*.0028;
+ let alt=smoothstep(.02,.77,d.z);
+ let glow=distance(d,sunDir);
+ let vapor=fbm(p*.89+vec2f(-t,-t*.7));
+ let smoke=fbm(p*1.35+vapor*1.3-t);
+ let clouds=smoothstep(.30,.68,.54*smoke+.46*vapor);
+ var c=mix(mist(d)*1.35,vec3f(.12,.187,.252),alt);
+ c=mix(c,mix(vec3f(.48,.292,.23),vec3f(.154,.168,.21),alt),clouds);
+ c+=vec3f(1.,.61,.277)*exp(-glow*4.26)*(.87-.44*clouds);
+ c+=vec3f(1.,.91,.69)*(1.-smoothstep(.036,.042,glow))*(1.-.43*clouds);
+ if(cam.environment.x==1.){
+    c=mix(mist(d)*1.26,vec3f(.054,.242,.363),alt);
+    c=mix(c,mix(vec3f(.584,.689,.675),vec3f(.115,.255,.327),alt),clouds*.94);
+    c+=vec3f(.96,.974,.644)*exp(-glow*7.3)*(.73-.47*clouds);
+    c+=vec3f(1.,.99,.762)*(1.-smoothstep(.053,.057,glow))*(1.-.56*clouds);
+ }
+ let moon=normalize(vec3f(-.61,.71,.43));
+ let q=distance(d,moon)/.124;
+ if(q<1.){
+   let norm=normalize(d-moon*1.012+moon*.123*sqrt(1.-q*q));
+   let rock=fbm(d.xz*61.)*.5+fbm(d.xy*89.)*.5;
+   let phase=clamp(dot(norm,sunDir)+.18,0.,1.);
+   c=mix(c,vec3f(.419,.28,.27)+vec3f(.85,.54,.39)*phase*(.66+.65*rock),(.91-.7*clouds)*(1.-smoothstep(.98,1.,q)));
+ }
+ return vec4f(c*(1.-.19*dot(xy,xy)),1.);
+}
+
+
+struct Particle {
+ @builtin(position) clip:vec4f, @location(0) uv:vec2f, @location(1) @interpolate(flat) data:vec3f
+}
+fn corner(i:u32)->vec2f {
+ return array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[i];
+}
+fn billboard(p:vec3f,uv:vec2f,sz:vec2f)->vec4f {
+ let right=vec3f(cam.right.xy,0.);
+ let up=cross(right,cam.forward.xyz);
+ return cam.vp*vec4f(p+right*uv.x*sz.x+up*uv.y*sz.y,1.);
+}
+@vertex fn vsSmoke(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Particle{
+ let uv=corner(i);let f=cam.fires[j/3u];let seed=f32(j);
+ let stage=fract(cam.eye.w*select(.125,.037,f.w>4.)+f32(j%3u)/3.+hash(floor(seed/3.)));
+ let t=stage*stage;
+ let p=f.xyz+vec3f(-t*137.,.0,26.+224.*stage)*f.w;
+ let size=(45.+stage*85.)*f.w*select(1.,1.5,f.w>4.);
+ return Particle(billboard(p,uv,vec2f(size)),uv,vec3f(stage,seed,f.w));
+}
+@fragment fn fsSmoke(v:Particle)->@location(0) vec4f{
+ let uv=v.uv;let t=v.data.x;
+ let f=fbm(uv*1.72+v.data.y-vec2f(t,t*1.4));
+ let density=smoothstep(.22,.96,(1.-dot(uv,uv))*f*1.55);
+ if(cam.environment.x==1.){return vec4f(.45,.87,.812,density*sin(3.14159*t)*.126);}
+ let plume=v.data.z>4.;
+ if(plume){
+    let ash=mix(vec3f(.90,.335,.111),vec3f(.155,.116,.127),smoothstep(.03,.29,t));
+    return vec4f(ash+f*.097,clamp(density*(1.-t)*2.,0.,.88)*smoothstep(0.,.084,t));
+ }
+ let glow=mix(vec3f(.81,.36,.164),vec3f(.185,.14,.143),smoothstep(0.,.47,t));
+ return vec4f(glow+f*.126,density*sin(3.14159*t)*select(.48,.94,plume));
+}
+@vertex fn vsFire(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Particle{
+ let uv=corner(i);let tag=f32(j);
+ if(tag<cam.extent.w){
+    let f=cam.fires[j];
+    if(f.w>4.){return Particle(billboard(f.xyz,uv,f.w*vec2f(113.,64.)),uv,vec3f(tag,2.,1.));}
+    return Particle(billboard(f.xyz+vec3f(0.,0.,f.w*33.),uv,f.w*vec2f(53.,69.)),uv,vec3f(tag,1.,1.));
+ }
+ let t=cam.eye.w;let vel=hash(tag+17.);
+ let center=vec3f(hash(tag)*2.-1.,hash(tag*3.)*2.-1.,vel*2.-1.)*1300.;
+ let drift=vec3f(-78.-vel*40.,6.,-39.-vel*15.)*t;
+ let rel=fract((center+drift-cam.eye.xyz)/2600.+.5)*2600.-1300.;
+ let size=(.41+1.15*hash(tag+221.));
+ return Particle(billboard(rel+cam.eye.xyz,uv,vec2f(size,size*1.54)),uv,vec3f(tag,.0,1.-smoothstep(941.,1290.,length(rel))));
+}
+@fragment fn fsFire(v:Particle)->@location(0) vec4f{
+ let q=v.uv;
+ if(cam.environment.x==1.){
+    let flicker=.7+.3*sin(cam.eye.w*2.+v.data.x);
+    let radial=max(0.,1.-length(q));
+    if(v.data.y<.5){return vec4f(vec3f(.52,.92,.773)*flicker*radial*v.data.z,1.);}
+    return vec4f(vec3f(.14,.77,.68)*radial*radial*flicker,1.);
+ }
+ if(v.data.y<.5){
+    return vec4f(mix(vec3f(.31,.27,.245),vec3f(1.,.34,.08),step(.75,hash(v.data.x+3.)))*max(0.,1.-dot(q,q))*v.data.z,1.);
+ }
+ if(v.data.y>1.5){
+    let gas=fbm(q*vec2f(7.,2.)-vec2f(0.,cam.eye.w*.88));
+    let heat=max(0.,1.-length(q*vec2f(1.36,2.18)));
+    let red=heat*heat+max(0.,heat*gas*2.-.42);
+    return vec4f(red*vec3f(1.24,.46,.10)+pow(max(0.,1.-length(q)),2.)*vec3f(.67,.18,.04),1.);
+ }
+ let t=cam.eye.w+v.data.x*22.;
+ let p=q+vec2f(.127*sin(q.y*6.-t*3.25)*(.89+q.y),.23);
+ let plume=fbm(p*vec2f(4.1,1.9)-vec2f(.0,t*2.73));
+ let fire=smoothstep(.33,.72,plume+max(0.,1.-abs(p.x)*2.1)-abs(p.y*.76)-.16)*smoothstep(-.54,-.25,p.y);
+ let glow=pow(max(0.,1.-length(q)),2.7);
+ return vec4f(fire*vec3f(1.,.59,.16)+glow*vec3f(.84,.23,.045),1.);
+}
+
+// The underside of the tide plane mirrors the actual moving ranks and ruins.
+@vertex fn vsMirror(v:Vertex,@builtin(instance_index) i:u32)->Varying {
+  var out=transform(v,i);
+  out.clip=cam.vp*vec4f(out.pos*vec3f(1.,1.,-1.),1.);
+  return out;
+}
+@fragment fn fsMirror(v:Varying)->@location(0) vec4f {
+  let albedo=textureSample(diffuse,wrap,v.uv).rgb*v.color;
+  if(v.pos.z<.25){discard;}
+  if(v.flags.x==5. && v.gear.z!=0.){
+    let incoming=coverage(v.clip.xy)<abs(v.gear.z);
+    if(incoming!=(v.gear.z<0.)){discard;}
+  }
+  let sun=abs(dot(normalize(v.n),sunDir))*shadowAt(v.pos);
+  var color=albedo*(vec3f(.56,.712,.756)+vec3f(.86,.89,.673)*sun);
+  if(v.flags.x==3.){color=vec3f(.28,1.,.93);}
+  let fog=smoothstep(500.,7050.,length(cam.eye.xyz-v.pos));
+  return vec4f(mix(color,vec3f(.39,.564,.61),fog),1.);
+}
+@group(2) @binding(2) var waveMap:texture_2d<f32>;
+@group(2) @binding(3) var floorMap:texture_2d<f32>;
+fn fieldUV(xy:vec2f)->vec2f {
+  return xy/vec2f(8448.,7040.)+.5;
+}
+fn water(xy:vec2f)->vec4f {
+  return textureSampleLevel(waveMap,reflectionFilter,fieldUV(xy),0.);
+}
+@vertex fn vsWater(v:Vertex,@builtin(instance_index) i:u32)->Varying {
+  var out=transform(v,i);
+  out.pos.z+=water(out.pos.xy).x;
+  out.clip=cam.vp*vec4f(out.pos,1.);
+  return out;
+}
+@fragment fn fsWater(v:Varying)->@location(0) vec4f {
+  let xy=v.pos.xy;
+  let t=cam.eye.w;
+  let view=normalize(cam.eye.xyz-v.pos);
+  let d=length(cam.eye.xyz-v.pos);
+  let flow=water(xy);
+  let east=vec2f(11.,0.);
+  let north=vec2f(0.,11.);
+  let e=water(xy+east).x;
+  let w=water(xy-east).x;
+  let u=water(xy+north).x;
+  let l=water(xy-north).x;
+  let slope=vec2f(e-w,u-l)/22.;
+  let curvature=(4.*flow.x-e-w-u-l)/121.;
+  let ripple=textureSample(detail,wrap,v.uv*.79+vec2f(t*.024,-t*.013)).xy-.5;
+  let swell=textureSample(detail,wrap,v.uv.yx*vec2f(2.3,.73)-vec2f(t*.039,t*.024)).xy-.5;
+  let bed=24.*sin(.00155*xy.x)*cos(.0024*xy.y)+17.*sin(.0021*xy.y+.0015*xy.x)+.024*abs(xy.y)-23.;
+  let depth=max(0.,v.pos.z-bed);
+  let wind=(ripple+swell*.65)*.248;
+  let nxy=wind-1.1*slope;
+  let n=normalize(vec3f(nxy,1.));
+  let cosine=clamp(dot(view,n),0.,1.);
+  let fresnel=.0204+.9796*pow(1.-cosine,5.);
+  let uv=v.clip.xy/cam.extent.xy;
+  let axes=vec2f(dot(nxy,cam.right.xy),dot(nxy,vec2f(-cam.right.y,cam.right.x)));
+  let jitter=axes*(.077+.208*(1.-smoothstep(310.,2350.,d)));
+  let refl=textureSample(reflectionMap,reflectionFilter,uv+jitter);
+  let sky=mix(vec3f(.213,.439,.537),vec3f(.63,.774,.76),1.-view.z);
+  let reflection=refl.rgb+(1.-refl.a)*sky;
+  let sun=shadowAt(v.pos+vec3f(0.,0.,1.));
+  // Shorten the path through the silt at near-normal incidence. The cosine
+  // below the interface follows Snell's law for an air/water boundary.
+  let ray=uv-axes*vec2f(1./cam.extent.z,1.)*min(.38,depth/max(d,70.));
+  let bent=textureSample(floorMap,reflectionFilter,ray);
+  let straight=textureSample(floorMap,reflectionFilter,uv);
+  let under=mix(straight,bent,smoothstep(.006,.04,bent.a));
+  let column=max(0.,min(depth+2.,(under.a-.04)*80.+v.pos.z));
+  let path=column*inverseSqrt(1.-.563*(1.-cosine*cosine));
+  let transmission=exp(-vec3f(.052,.028,.021)*path);
+  // The local curvature of a wave focuses or scatters direct light below it.
+  let caustic=clamp(curvature*column*1.55,-.38,.83)*sun;
+  let bedColor=under.rgb*(1.07+caustic)*vec3f(.82,1.,1.04);
+  let bottom=mix(vec3f(.048,.211,.245)*(.59+.49*sun),bedColor,transmission);
+  var c=sqrt(mix(bottom*bottom,reflection*reflection,fresnel));
+  let specular=.68*pow(max(0.,dot(n,normalize(view+sunDir))),358.);
+  c+=vec3f(.97,.924,.69)*sun*specular;
+  let cell=xy+flow.zw*.026+.44*t;
+  let foamDetail=noise(.36*cell)*.46+noise(cell*.98)*.34+.20*noise(cell*2.51);
+  let bubbly=flow.y+max(0.,curvature)*6.;
+  let foam=smoothstep(.042,.53,bubbly)*smoothstep(.35,.72,foamDetail+.18*bubbly);
+  c=mix(c,vec3f(.64,.797,.773)*(.47+.52*sun),foam*.74);
+  c=mix(c,sky,smoothstep(1700.,7000.,d)*.63);
+ if(cam.fx.x>.5){
+    c=vec3f(.086+.087*sun+.165*foam+.068*length(nxy)+.108*under.r);
+ }
+ if(cam.fx.y>.5){c=impactLight(c,v.pos,n,false,true);}
+  return vec4f(c,1.);
+}
+@vertex fn vsSpray(@location(0) motion:vec4f,@location(1) burst:vec4f,
+                   @builtin(vertex_index) i:u32)->Particle {
+  let uv=corner(i%6u);
+  let seed=burst.z+f32(i/6u)*5.33;
+  let a=hash(seed)*6.283185;
+  let strength=min(1.,burst.x/184.);
+  let t=max(0.,cam.eye.w-burst.y);
+  let vz=(87.+141.*strength)*(.40+.60*hash(seed+1.));
+  let h=t*(vz-313.5*t);
+  let radial=vec2f(cos(a),sin(a));
+  let drift=motion.zw*.28+radial*(53.+84.*strength)*(.42+.70*hash(seed+2.));
+  let p=vec3f(motion.xy+radial*8.+drift*t,h+1.);
+  let sz=(.28+.81*hash(seed+3.))*(.72+strength*.6);
+  let fade=smoothstep(0.,2.2,h)*(.41+burst.w*.45);
+  let aspect=1.+abs(vz-627.*t)*.0065;
+  return Particle(billboard(p,uv,sz*vec2f(1.,aspect)),uv,vec3f(fade,hash(seed+4.),0.));
+}
+@fragment fn fsSpray(v:Particle)->@location(0) vec4f {
+  let rim=1.-smoothstep(.06,1.,dot(v.uv,v.uv));
+  return vec4f(vec3f(.73,.931,.957)*(.69+.44*v.data.y),rim*v.data.x);
+}
